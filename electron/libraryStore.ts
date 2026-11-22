@@ -65,11 +65,22 @@ export class LibraryStore {
         const parsed = JSON.parse(raw) as Partial<LibraryDatabase>;
         if (parsed && parsed.version === 1) {
           const fallback = DEFAULT_DB(defaultLang);
-          return {
+          const artworks = parsed.artworks && typeof parsed.artworks === 'object' ? parsed.artworks : {};
+          let migrated = false;
+          for (const art of Object.values(artworks)) {
+            if (art.thumbnailDataUrl && !art.thumbnailDataUrl.startsWith('atelier-file://local/')) {
+              const thumbFile = path.join(this.thumbnailsDir, `${art.id}.jpg`);
+              art.thumbnailDataUrl = fs.existsSync(thumbFile)
+                ? `atelier-file://local/?path=${encodeURIComponent(thumbFile)}`
+                : undefined;
+              migrated = true;
+            }
+          }
+          const loaded: LibraryDatabase = {
             version: 1,
             watchedFolders: Array.isArray(parsed.watchedFolders) ? parsed.watchedFolders : [],
             collections: Array.isArray(parsed.collections) ? parsed.collections : fallback.collections,
-            artworks: parsed.artworks && typeof parsed.artworks === 'object' ? parsed.artworks : {},
+            artworks,
             signingKeys: Array.isArray(parsed.signingKeys) ? parsed.signingKeys : [],
             trustedKeys: Array.isArray(parsed.trustedKeys) ? parsed.trustedKeys : [],
             settings: {
@@ -77,6 +88,8 @@ export class LibraryStore {
               ...(parsed.settings ?? {}),
             },
           };
+          if (migrated) this.persist(loaded);
+          return loaded;
         }
       }
     } catch (err) {

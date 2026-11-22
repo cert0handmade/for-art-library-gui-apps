@@ -8,6 +8,10 @@ import type { LibraryStore } from './libraryStore';
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.avif']);
 const IGNORED_DIRS = new Set(['.git', 'node_modules', '.DS_Store', '@eaDir']);
 
+export function toAtelierFileUrl(filePath: string): string {
+  return `atelier-file://local/?path=${encodeURIComponent(filePath)}`;
+}
+
 export function artworkIdFromPath(filePath: string): string {
   const resolved = path.resolve(filePath);
   return crypto.createHash('sha1').update(resolved).digest('hex').slice(0, 16);
@@ -33,7 +37,6 @@ function probePngHeaderAndText(filePath: string): QuickPngProbe {
     const bytesRead = fs.readSync(fd, buf, 0, maxRead, 0);
     if (bytesRead < 33) return { text };
 
-    // PNG signature check
     if (
       buf[0] !== 0x89 ||
       buf[1] !== 0x50 ||
@@ -182,13 +185,21 @@ export function buildArtworkEntry(
     collectionIds: existing?.collectionIds ?? [],
     notes: existing?.notes ?? '',
     chmSummary,
-    thumbnailDataUrl: fs.existsSync(thumbFile) ? `atelier-file://${encodeURIComponent(thumbFile)}` : undefined,
+    thumbnailDataUrl: fs.existsSync(thumbFile) ? toAtelierFileUrl(thumbFile) : undefined,
     addedAt: existing?.addedAt ?? new Date().toISOString(),
     lastViewedAt: existing?.lastViewedAt,
   };
 }
 
-function collectFilesRecursive(rootDir: string, out: string[]): void {
+function collectFilesRecursive(rootDir: string, out: string[], visitedDirs = new Set<string>()): void {
+  try {
+    const real = fs.realpathSync(rootDir);
+    if (visitedDirs.has(real)) return;
+    visitedDirs.add(real);
+  } catch {
+    return;
+  }
+
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(rootDir, { withFileTypes: true });
@@ -199,10 +210,21 @@ function collectFilesRecursive(rootDir: string, out: string[]): void {
     if (entry.name.startsWith('.') || IGNORED_DIRS.has(entry.name)) continue;
     const full = path.join(rootDir, entry.name);
     if (entry.isDirectory()) {
-      collectFilesRecursive(full, out);
+      collectFilesRecursive(full, out, visitedDirs);
     } else if (entry.isFile()) {
       if (IMAGE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) {
         out.push(full);
+      }
+    } else if (entry.isSymbolicLink()) {
+      try {
+        const st = fs.statSync(full);
+        if (st.isDirectory()) {
+          collectFilesRecursive(full, out, visitedDirs);
+        } else if (st.isFile() && IMAGE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) {
+          out.push(full);
+        }
+      } catch {
+        // Ignore broken symlinks
       }
     }
   }
@@ -225,7 +247,12 @@ export function scanAllWatchedFolders(store: LibraryStore): { addedOrUpdated: nu
       const existing = db.artworks[id];
       const item = buildArtworkEntry(resolved, folder.path, store, existing);
       if (item) {
-        if (!existing || existing.mtimeMs !== item.mtimeMs || existing.fileSizeBytes !== item.fileSizeBytes || !existing.thumbnailDataUrl) {
+        if (
+          !existing ||
+          existing.mtimeMs !== item.mtimeMs ||
+          existing.fileSizeBytes !== item.fileSizeBytes ||
+          existing.thumbnailDataUrl !== item.thumbnailDataUrl
+        ) {
           batch.push(item);
         }
       }
@@ -233,7 +260,6 @@ export function scanAllWatchedFolders(store: LibraryStore): { addedOrUpdated: nu
     store.markFolderScanned(folder.path);
   }
 
-  // Remove artworks that belonged to watched folders whose files no longer exist
   const watchedSet = new Set(db.watchedFolders.map((f) => path.resolve(f.path)));
   let removed = 0;
   for (const [id, art] of Object.entries(db.artworks)) {
@@ -286,7 +312,7 @@ export class FolderWatchManager {
         });
         this.watchers.set(dir, watcher);
       } catch {
-        // Fallback if recursive watch isn't supported on an older kernel
+        // Fallback if recursive watch isn't supported
       }
     }
   }

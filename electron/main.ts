@@ -1,7 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { pathToFileURL } from 'url';
-import { app, BrowserWindow, dialog, ipcMain, net, protocol, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, protocol, shell } from 'electron';
 import { buildArtworkEntry, FolderWatchManager, scanAllWatchedFolders } from './folderScanner';
 import { LibraryStore } from './libraryStore';
 import type {
@@ -23,6 +22,32 @@ protocol.registerSchemesAsPrivileged([
     },
   },
 ]);
+
+const MIME_BY_EXT: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+  '.avif': 'image/avif',
+  '.svg': 'image/svg+xml',
+};
+
+function resolveAtelierRequestPath(requestUrl: string): string | null {
+  try {
+    const parsed = new URL(requestUrl);
+    if (parsed.hostname === 'local') {
+      const paramPath = parsed.searchParams.get('path');
+      if (paramPath) return path.resolve(paramPath);
+    }
+    const raw = requestUrl.replace(/^atelier-file:\/\/\/?/, '');
+    const decoded = decodeURIComponent(raw);
+    return path.resolve(path.isAbsolute(decoded) ? decoded : `/${decoded}`);
+  } catch {
+    return null;
+  }
+}
 
 let mainWindow: BrowserWindow | null = null;
 let store: LibraryStore;
@@ -68,17 +93,23 @@ function createWindow(): void {
 app.whenReady().then(() => {
   store = new LibraryStore(app.getPath('userData'), app.getLocale());
 
-  protocol.handle('atelier-file', (request) => {
+  protocol.handle('atelier-file', async (request) => {
+    const targetPath = resolveAtelierRequestPath(request.url);
+    if (!targetPath || !store.isPathAllowed(targetPath)) {
+      return new Response('Not found', { status: 404 });
+    }
     try {
-      const raw = request.url.replace(/^atelier-file:\/\/\/?/, '');
-      const decodedPath = decodeURIComponent(raw);
-      const normalized = path.isAbsolute(decodedPath) ? decodedPath : `/${decodedPath}`;
-      if (!store.isPathAllowed(normalized) || !fs.existsSync(normalized)) {
-        return new Response('Not found', { status: 404 });
-      }
-      return net.fetch(pathToFileURL(normalized).toString());
+      const data = await fs.promises.readFile(targetPath);
+      const ext = path.extname(targetPath).toLowerCase();
+      return new Response(data, {
+        status: 200,
+        headers: {
+          'Content-Type': MIME_BY_EXT[ext] || 'application/octet-stream',
+          'Cache-Control': 'private, max-age=3600',
+        },
+      });
     } catch {
-      return new Response('Invalid request', { status: 400 });
+      return new Response('Not found', { status: 404 });
     }
   });
 

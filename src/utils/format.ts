@@ -18,7 +18,7 @@ export function formatUnixDate(unixSec: number, locale: 'ja' | 'en'): string {
 }
 
 export function atelierFileUrl(filePath: string): string {
-  return `atelier-file://${encodeURIComponent(filePath)}`;
+  return `atelier-file://local/?path=${encodeURIComponent(filePath)}`;
 }
 
 export function artworkThumbOrFullUrl(art: ArtworkItem): string {
