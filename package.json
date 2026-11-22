@@ -1,0 +1,41 @@
+{
+  "name": "atelier-deck",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AtelierDeck — Standalone Steam-inspired local art & illustration library GUI with built-in Certified Handmade (CHM-Protocol v1) cryptographic provenance",
+  "main": "dist-electron/electron/main.js",
+  "scripts": {
+    "dev": "concurrently -k \"vite\" \"tsc -p tsconfig.node.json && wait-on http://localhost:5173 && electron . --dev\"",
+    "build": "tsc && tsc -p tsconfig.node.json && vite build",
+    "start": "npm run build && electron .",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@noble/ed25519": "^2.2.3",
+    "@noble/hashes": "^1.7.1",
+    "cborg": "^4.2.9",
+    "fast-png": "^6.4.0",
+    "jsqr": "^1.4.0",
+    "lucide-react": "^0.475.0",
+    "qrcode": "^1.5.4",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.9",
+    "@types/node": "^22.13.5",
+    "@types/qrcode": "^1.5.5",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "concurrently": "^9.1.2",
+    "electron": "^34.2.0",
+    "tailwindcss": "^4.0.9",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.1",
+    "vitest": "^3.0.7",
+    "wait-on": "^8.0.2"
+  }
+}
