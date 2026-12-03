@@ -9,7 +9,8 @@
     "build": "tsc && tsc -p tsconfig.node.json && vite build",
     "start": "npm run build && electron .",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "test:electron": "npm run build && electron electron-smoke.cjs"
   },
   "license": "MIT",
   "dependencies": {

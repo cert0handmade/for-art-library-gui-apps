@@ -4,6 +4,7 @@ import path from 'path';
 import { nativeImage } from 'electron';
 import type { ArtworkItem } from '../src/types/art';
 import type { LibraryStore } from './libraryStore';
+import { isPathWithinOrEqual, MAX_MAIN_DECODE_BYTES, MAX_MAIN_DECODE_PIXELS } from './security';
 
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.avif']);
 const IGNORED_DIRS = new Set(['.git', 'node_modules', '.DS_Store', '@eaDir']);
@@ -130,19 +131,26 @@ export function buildArtworkEntry(
     existing.mtimeMs !== stat.mtimeMs ||
     existing.fileSizeBytes !== stat.size ||
     !fs.existsSync(thumbFile);
+  // Never hand attacker-sized images to the main-process decoder.
+  const canDecode = stat.size <= MAX_MAIN_DECODE_BYTES;
 
   let width = existing?.width;
   let height = existing?.height;
   let pngText: Record<string, string> = {};
 
-  if (ext === '.png' && needsRefresh) {
+  if (ext === '.png' && needsRefresh && canDecode) {
     const probe = probePngHeaderAndText(resolved);
     if (probe.width) width = probe.width;
     if (probe.height) height = probe.height;
     pngText = probe.text;
   }
 
-  if (needsRefresh) {
+  const tooManyPixels =
+    typeof width === 'number' &&
+    typeof height === 'number' &&
+    width * height > MAX_MAIN_DECODE_PIXELS;
+
+  if (needsRefresh && canDecode && !tooManyPixels) {
     const dim = generateThumbnail(resolved, thumbFile);
     if (!width && dim.width) width = dim.width;
     if (!height && dim.height) height = dim.height;
@@ -191,14 +199,20 @@ export function buildArtworkEntry(
   };
 }
 
-function collectFilesRecursive(rootDir: string, out: string[], visitedDirs = new Set<string>()): void {
+function collectFilesRecursive(
+  rootDir: string,
+  out: string[],
+  boundaryRootReal: string,
+  visitedDirs = new Set<string>(),
+): void {
+  let real: string;
   try {
-    const real = fs.realpathSync(rootDir);
-    if (visitedDirs.has(real)) return;
-    visitedDirs.add(real);
+    real = fs.realpathSync(rootDir);
   } catch {
     return;
   }
+  if (visitedDirs.has(real)) return;
+  visitedDirs.add(real);
 
   let entries: fs.Dirent[];
   try {
@@ -210,16 +224,21 @@ function collectFilesRecursive(rootDir: string, out: string[], visitedDirs = new
     if (entry.name.startsWith('.') || IGNORED_DIRS.has(entry.name)) continue;
     const full = path.join(rootDir, entry.name);
     if (entry.isDirectory()) {
-      collectFilesRecursive(full, out, visitedDirs);
+      collectFilesRecursive(full, out, boundaryRootReal, visitedDirs);
     } else if (entry.isFile()) {
       if (IMAGE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) {
         out.push(full);
       }
     } else if (entry.isSymbolicLink()) {
       try {
+        // A symlink may only be indexed when it stays inside the watched root;
+        // otherwise a link dropped into the folder would widen the library
+        // boundary to arbitrary files on disk.
+        const targetReal = fs.realpathSync(full);
+        if (!isPathWithinOrEqual(boundaryRootReal, targetReal)) continue;
         const st = fs.statSync(full);
         if (st.isDirectory()) {
-          collectFilesRecursive(full, out, visitedDirs);
+          collectFilesRecursive(full, out, boundaryRootReal, visitedDirs);
         } else if (st.isFile() && IMAGE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) {
           out.push(full);
         }
@@ -237,8 +256,14 @@ export function scanAllWatchedFolders(store: LibraryStore): { addedOrUpdated: nu
 
   for (const folder of db.watchedFolders) {
     if (!fs.existsSync(folder.path)) continue;
+    let folderReal: string;
+    try {
+      folderReal = fs.realpathSync(folder.path);
+    } catch {
+      continue;
+    }
     const files: string[] = [];
-    collectFilesRecursive(folder.path, files);
+    collectFilesRecursive(folder.path, files, folderReal);
 
     for (const filePath of files) {
       const resolved = path.resolve(filePath);

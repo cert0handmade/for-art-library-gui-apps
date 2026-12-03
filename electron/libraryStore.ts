@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import { canonicalPath, isPathInside, sanitizeArtworkPatch } from './security';
 import type {
   ArtCollection,
   ArtworkItem,
@@ -112,19 +113,50 @@ export class LibraryStore {
     return this.db;
   }
 
+  /**
+   * Authorization boundary for every privileged filesystem access.
+   *
+   * The candidate is canonicalised (symlinks resolved) before it is compared
+   * with the canonical roots, so a symlink inside a watched folder cannot be
+   * used to read a file outside of it. Vendored artworks that were imported
+   * through a native dialog (folder is not watched) are allowed by exact
+   * canonical path match; scanned artworks whose folder is watched must still
+   * resolve inside that folder.
+   */
   isPathAllowed(targetPath: string): boolean {
+    if (typeof targetPath !== 'string' || !targetPath || targetPath.includes('\0')) return false;
     const resolved = path.resolve(targetPath);
-    if (resolved.startsWith(path.resolve(this.thumbnailsDir) + path.sep)) {
+    const canonical = canonicalPath(resolved);
+
+    // Thumbnails: the canonical path must stay inside the canonical cache dir.
+    const thumbnailsRootReal = canonicalPath(this.thumbnailsDir);
+    if (canonical === thumbnailsRootReal || isPathInside(thumbnailsRootReal, canonical)) {
       return true;
     }
-    for (const art of Object.values(this.db.artworks)) {
-      if (path.resolve(art.filePath) === resolved) return true;
-    }
+
+    // Watched folders cover the common case and there are only ever a handful.
     for (const folder of this.db.watchedFolders) {
-      const folderResolved = path.resolve(folder.path);
-      if (resolved === folderResolved || resolved.startsWith(folderResolved + path.sep)) {
-        return true;
-      }
+      const rootReal = canonicalPath(folder.path);
+      if (canonical === rootReal || isPathInside(rootReal, canonical)) return true;
+    }
+
+    // Artworks imported through a native dialog live outside watched folders and
+    // are allowed by exact path only.
+    for (const art of Object.values(this.db.artworks)) {
+      if (path.resolve(art.filePath) !== resolved) continue;
+      const artworkRoot = canonicalPath(art.folderPath);
+      const watched = this.db.watchedFolders.some((folder) => path.resolve(folder.path) === path.resolve(art.folderPath));
+      if (!watched) return true;
+      return canonical === artworkRoot || isPathInside(artworkRoot, canonical);
+    }
+
+    // Canonical fallback: callers may hand us a symlink path instead of its target.
+    for (const art of Object.values(this.db.artworks)) {
+      if (canonicalPath(art.filePath) !== canonical) continue;
+      const artworkRoot = canonicalPath(art.folderPath);
+      const watched = this.db.watchedFolders.some((folder) => canonicalPath(folder.path) === artworkRoot);
+      if (!watched) return true;
+      return canonical === artworkRoot || isPathInside(artworkRoot, canonical);
     }
     return false;
   }
@@ -188,7 +220,8 @@ export class LibraryStore {
   updateArtwork(id: string, patch: Partial<ArtworkItem>): ArtworkItem | null {
     const current = this.db.artworks[id];
     if (!current) return null;
-    const updated: ArtworkItem = { ...current, ...patch, id: current.id };
+    const sanitized = sanitizeArtworkPatch(patch);
+    const updated: ArtworkItem = { ...current, ...sanitized, id: current.id };
     this.db.artworks[id] = updated;
     this.persist();
     return updated;

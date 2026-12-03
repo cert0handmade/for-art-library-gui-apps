@@ -1,15 +1,31 @@
-import fs from 'fs';
 import path from 'path';
-import { app, BrowserWindow, dialog, ipcMain, protocol, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, protocol, shell, type IpcMainInvokeEvent } from 'electron';
 import { buildArtworkEntry, FolderWatchManager, scanAllWatchedFolders } from './folderScanner';
 import { LibraryStore } from './libraryStore';
-import type {
-  ArtCollection,
-  ArtworkItem,
-  LibraryDatabase,
-  LocalSigningKey,
-  TrustedPublicKey,
-} from '../src/types/art';
+import {
+  authorizeLocalFile,
+  certifiedNameBase,
+  isAllowedExternalUrl,
+  isImageExtension,
+  isTrustedFrameUrl,
+  MAX_IMAGE_BYTES,
+  MAX_JSON_BYTES,
+  readFileBoundedSync,
+  resolveAuthorizedProtocolPath,
+  readFileNoFollow,
+  sanitizeArtworkPatch,
+  sanitizeCollectionInput,
+  sanitizeCollectionPatch,
+  sanitizeExportFileName,
+  sanitizeSettingsPatch,
+  sanitizeSigningKey,
+  sanitizeTrustedKey,
+  validateId,
+  validatePngBytes,
+  writeCertifiedPng,
+  writeFileNoFollow,
+} from './security';
+import type { ArtworkItem } from '../src/types/art';
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -18,7 +34,9 @@ protocol.registerSchemesAsPrivileged([
       standard: true,
       secure: true,
       supportFetchAPI: true,
-      bypassCSP: true,
+      // The renderer CSP already allows `atelier-file:` for img-src; the scheme
+      // itself must not be allowed to bypass the document CSP.
+      bypassCSP: false,
     },
   },
 ]);
@@ -34,24 +52,42 @@ const MIME_BY_EXT: Record<string, string> = {
   '.svg': 'image/svg+xml',
 };
 
-function resolveAtelierRequestPath(requestUrl: string): string | null {
-  try {
-    const parsed = new URL(requestUrl);
-    if (parsed.hostname === 'local') {
-      const paramPath = parsed.searchParams.get('path');
-      if (paramPath) return path.resolve(paramPath);
-    }
-    const raw = requestUrl.replace(/^atelier-file:\/\/\/?/, '');
-    const decoded = decodeURIComponent(raw);
-    return path.resolve(path.isAbsolute(decoded) ? decoded : `/${decoded}`);
-  } catch {
-    return null;
+let mainWindow: BrowserWindow | null = null;
+let store: LibraryStore;
+let trustedDevOrigin: string | null = null;
+const watchManager = new FolderWatchManager();
+
+function appDistDir(): string {
+  return path.join(app.getAppPath(), 'dist');
+}
+
+/**
+ * Every IPC handler is gated on: (1) the message coming from our BrowserWindow,
+ * (2) the top-level frame only, and (3) a document origin we loaded ourselves.
+ */
+function assertTrustedSender(event: IpcMainInvokeEvent): void {
+  const win = mainWindow;
+  if (!win || win.isDestroyed() || event.sender !== win.webContents) {
+    throw new Error('IPC rejected: untrusted sender');
+  }
+  const frame = event.senderFrame;
+  if (!frame || frame.parent !== null) {
+    throw new Error('IPC rejected: untrusted frame');
+  }
+  if (!isTrustedFrameUrl(frame.url, { devOrigin: trustedDevOrigin, appDistDir: appDistDir() })) {
+    throw new Error('IPC rejected: untrusted origin');
   }
 }
 
-let mainWindow: BrowserWindow | null = null;
-let store: LibraryStore;
-const watchManager = new FolderWatchManager();
+function handleIpc<Args extends unknown[], Result>(
+  channel: string,
+  listener: (event: IpcMainInvokeEvent, ...args: Args) => Result | Promise<Result>,
+): void {
+  ipcMain.handle(channel, (event, ...args) => {
+    assertTrustedSender(event);
+    return listener(event, ...(args as Args));
+  });
+}
 
 function broadcastLibrary(): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -61,6 +97,16 @@ function broadcastLibrary(): void {
 
 function createWindow(): void {
   const isDev = !app.isPackaged && Boolean(process.env.VITE_DEV_SERVER_URL || process.argv.includes('--dev'));
+  const devUrl = process.env.VITE_DEV_SERVER_URL || (isDev ? 'http://localhost:5173' : null);
+  if (devUrl) {
+    try {
+      trustedDevOrigin = new URL(devUrl).origin;
+    } catch {
+      trustedDevOrigin = null;
+    }
+  } else {
+    trustedDevOrigin = null;
+  }
   mainWindow = new BrowserWindow({
     width: 1420,
     height: 900,
@@ -74,16 +120,34 @@ function createWindow(): void {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
     },
+  });
+
+  // The renderer is a single local document. Any attempt to navigate it (or to
+  // spawn a new window that would inherit the preload bridge) is denied.
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  const blockUntrustedNavigation = (
+    event: Electron.Event,
+    targetUrl: string,
+  ): void => {
+    if (!isTrustedFrameUrl(targetUrl, { devOrigin: trustedDevOrigin, appDistDir: appDistDir() })) {
+      event.preventDefault();
+    }
+  };
+  mainWindow.webContents.on('will-navigate', blockUntrustedNavigation);
+  mainWindow.webContents.on('will-redirect', blockUntrustedNavigation);
+  mainWindow.webContents.on('will-attach-webview', (event) => {
+    event.preventDefault();
   });
 
   mainWindow.once('ready-to-show', () => {
     mainWindow?.show();
   });
 
-  if (isDev || process.env.VITE_DEV_SERVER_URL) {
-    const devUrl = process.env.VITE_DEV_SERVER_URL || 'http://localhost:5173';
+  if (devUrl) {
     void mainWindow.loadURL(devUrl);
   } else {
     void mainWindow.loadFile(path.join(app.getAppPath(), 'dist/index.html'));
@@ -94,18 +158,25 @@ app.whenReady().then(() => {
   store = new LibraryStore(app.getPath('userData'), app.getLocale());
 
   protocol.handle('atelier-file', async (request) => {
-    const targetPath = resolveAtelierRequestPath(request.url);
-    if (!targetPath || !store.isPathAllowed(targetPath)) {
+    const targetPath = resolveAuthorizedProtocolPath(request.url, {
+      isPathAllowed: (candidate) => store.isPathAllowed(candidate),
+      maxBytes: MAX_IMAGE_BYTES,
+      requireImageExtension: true,
+    });
+    if (!targetPath) {
       return new Response('Not found', { status: 404 });
     }
     try {
-      const data = await fs.promises.readFile(targetPath);
+      const data = await readFileNoFollow(targetPath, MAX_IMAGE_BYTES);
       const ext = path.extname(targetPath).toLowerCase();
-      return new Response(data, {
+      return new Response(new Uint8Array(data), {
         status: 200,
         headers: {
           'Content-Type': MIME_BY_EXT[ext] || 'application/octet-stream',
           'Cache-Control': 'private, max-age=3600',
+          'X-Content-Type-Options': 'nosniff',
+          // Neutralise script execution if an allowed file is opened directly.
+          'Content-Security-Policy': "default-src 'none'; sandbox",
         },
       });
     } catch {
@@ -133,9 +204,15 @@ app.on('window-all-closed', () => {
 });
 
 function registerIpcHandlers(): void {
-  ipcMain.handle('atelier:get-library', () => store.getSnapshot());
+  const authorize = (filePath: unknown): string =>
+    authorizeLocalFile(filePath, {
+      isPathAllowed: (candidate) => store.isPathAllowed(candidate),
+      maxBytes: MAX_IMAGE_BYTES,
+    });
 
-  ipcMain.handle('atelier:add-watched-folder', async () => {
+  handleIpc('atelier:get-library', () => store.getSnapshot());
+
+  handleIpc('atelier:add-watched-folder', async () => {
     const win = mainWindow ?? undefined;
     const res = await dialog.showOpenDialog(win!, {
       properties: ['openDirectory'],
@@ -149,18 +226,21 @@ function registerIpcHandlers(): void {
     return { folder, library: store.getSnapshot() };
   });
 
-  ipcMain.handle('atelier:remove-watched-folder', (_e, folderPath: string) => {
+  handleIpc('atelier:remove-watched-folder', (_e, folderPath: unknown) => {
+    if (typeof folderPath !== 'string' || !folderPath || folderPath.includes('\0')) {
+      throw new Error('Invalid folder path');
+    }
     store.removeWatchedFolder(folderPath);
     watchManager.syncWatchers(store, broadcastLibrary);
     return store.getSnapshot();
   });
 
-  ipcMain.handle('atelier:rescan-folders', () => {
+  handleIpc('atelier:rescan-folders', () => {
     const stats = scanAllWatchedFolders(store);
     return { library: store.getSnapshot(), stats };
   });
 
-  ipcMain.handle('atelier:import-files', async () => {
+  handleIpc('atelier:import-files', async () => {
     const res = await dialog.showOpenDialog(mainWindow!, {
       properties: ['openFile', 'multiSelections'],
       filters: [{ name: 'Artworks', extensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'avif'] }],
@@ -177,154 +257,160 @@ function registerIpcHandlers(): void {
     return store.getSnapshot();
   });
 
-  ipcMain.handle('atelier:read-image-bytes', (_e, filePath: string) => {
-    const resolved = path.resolve(filePath);
-    if (!store.isPathAllowed(resolved)) {
-      throw new Error('Access denied: file is outside registered library');
+  handleIpc('atelier:read-image-bytes', async (_e, filePath: unknown) => {
+    const targetPath = authorize(filePath);
+    if (!isImageExtension(targetPath)) {
+      throw new Error('Access denied: unsupported file type');
     }
-    return new Uint8Array(fs.readFileSync(resolved));
+    return new Uint8Array(await readFileNoFollow(targetPath, MAX_IMAGE_BYTES));
   });
 
-  ipcMain.handle(
-    'atelier:save-signed-artwork',
-    async (
-      _e,
-      params: {
-        sourcePath?: string;
-        suggestedName: string;
-        pngBytes: Uint8Array;
-        saveMode: 'alongside' | 'choose';
-      },
-    ) => {
-      let targetPath: string | null = null;
-      const cleanName = params.suggestedName.replace(/\.[^.]+$/, '') + '.certified.png';
+  handleIpc('atelier:save-signed-artwork', async (_e, rawParams: unknown) => {
+    if (!rawParams || typeof rawParams !== 'object' || Array.isArray(rawParams)) {
+      throw new Error('Invalid save request');
+    }
+    const params = rawParams as Record<string, unknown>;
+    const pngBytes = validatePngBytes(params.pngBytes);
+    const requestedMode =
+      params.saveMode === 'alongside' || params.saveMode === 'choose' ? params.saveMode : null;
+    if (!requestedMode) throw new Error('Invalid save mode');
+    const nameBase = certifiedNameBase(params.suggestedName);
+    if (!nameBase) throw new Error('Invalid suggested file name');
 
-      if (params.saveMode === 'alongside' && params.sourcePath) {
-        const dir = path.dirname(path.resolve(params.sourcePath));
-        targetPath = path.join(dir, cleanName);
-      } else {
-        const defaultDir = params.sourcePath ? path.dirname(path.resolve(params.sourcePath)) : app.getPath('pictures');
-        const saveRes = await dialog.showSaveDialog(mainWindow!, {
-          defaultPath: path.join(defaultDir, cleanName),
-          filters: [{ name: 'Certified Handmade PNG', extensions: ['png'] }],
-        });
-        if (!saveRes.canceled && saveRes.filePath) {
-          targetPath = saveRes.filePath;
-        }
+    let sourcePath: string | null = null;
+    if (params.sourcePath !== undefined && params.sourcePath !== null) {
+      sourcePath = authorize(params.sourcePath);
+      if (!isImageExtension(sourcePath)) {
+        throw new Error('Access denied: unsupported source file type');
       }
+    }
+    // Preserve the previous behaviour: "alongside" without a known source falls
+    // back to the native save dialog instead of writing anywhere guessable.
+    const saveMode = requestedMode === 'alongside' && !sourcePath ? 'choose' : requestedMode;
 
-      if (!targetPath) {
+    let targetPath: string | null = null;
+    if (saveMode === 'alongside') {
+      targetPath = writeCertifiedPng(path.dirname(sourcePath as string), nameBase, pngBytes);
+    } else {
+      const defaultDir = sourcePath ? path.dirname(sourcePath) : app.getPath('pictures');
+      const saveRes = await dialog.showSaveDialog(mainWindow!, {
+        defaultPath: path.join(defaultDir, `${nameBase}.certified.png`),
+        filters: [{ name: 'Certified Handmade PNG', extensions: ['png'] }],
+      });
+      if (saveRes.canceled || !saveRes.filePath) {
         return { savedPath: null, artwork: null, library: store.getSnapshot() };
       }
-
-      fs.writeFileSync(targetPath, Buffer.from(params.pngBytes));
-      const folder = path.dirname(targetPath);
-      const item = buildArtworkEntry(targetPath, folder, store);
-      if (item) {
-        store.upsertArtwork(item);
+      targetPath = path.resolve(saveRes.filePath);
+      if (path.extname(targetPath).toLowerCase() !== '.png') {
+        targetPath = `${targetPath.replace(/\.[^./\\]*$/, '')}.png`;
       }
-      return { savedPath: targetPath, artwork: item, library: store.getSnapshot() };
-    },
-  );
+      writeFileNoFollow(targetPath, pngBytes);
+    }
 
-  ipcMain.handle('atelier:update-artwork', (_e, id: string, patch: Partial<ArtworkItem>) => {
-    store.updateArtwork(id, patch);
+    const folder = path.dirname(targetPath);
+    const item = buildArtworkEntry(targetPath, folder, store);
+    if (item) store.upsertArtwork(item);
+    return { savedPath: targetPath, artwork: item, library: store.getSnapshot() };
+  });
+
+  handleIpc('atelier:update-artwork', (_e, id: unknown, patch: unknown) => {
+    store.updateArtwork(validateId(id), sanitizeArtworkPatch(patch));
     return store.getSnapshot();
   });
 
-  ipcMain.handle(
-    'atelier:create-collection',
-    (_e, input: { name: string; description?: string; accentColor?: string }) => {
-      store.createCollection(input);
-      return store.getSnapshot();
-    },
-  );
-
-  ipcMain.handle('atelier:update-collection', (_e, id: string, patch: Partial<ArtCollection>) => {
-    store.updateCollection(id, patch);
+  handleIpc('atelier:create-collection', (_e, input: unknown) => {
+    store.createCollection(sanitizeCollectionInput(input));
     return store.getSnapshot();
   });
 
-  ipcMain.handle('atelier:delete-collection', (_e, id: string) => {
-    store.deleteCollection(id);
+  handleIpc('atelier:update-collection', (_e, id: unknown, patch: unknown) => {
+    store.updateCollection(validateId(id), sanitizeCollectionPatch(patch));
     return store.getSnapshot();
   });
 
-  ipcMain.handle('atelier:save-signing-key', (_e, key: LocalSigningKey) => {
-    store.saveSigningKey(key);
+  handleIpc('atelier:delete-collection', (_e, id: unknown) => {
+    store.deleteCollection(validateId(id));
     return store.getSnapshot();
   });
 
-  ipcMain.handle('atelier:mark-key-backup-downloaded', (_e, id: string) => {
-    store.markKeyBackupDownloaded(id);
+  handleIpc('atelier:save-signing-key', (_e, key: unknown) => {
+    store.saveSigningKey(sanitizeSigningKey(key));
     return store.getSnapshot();
   });
 
-  ipcMain.handle('atelier:delete-signing-key', (_e, id: string) => {
-    store.deleteSigningKey(id);
+  handleIpc('atelier:mark-key-backup-downloaded', (_e, id: unknown) => {
+    store.markKeyBackupDownloaded(validateId(id));
     return store.getSnapshot();
   });
 
-  ipcMain.handle('atelier:save-trusted-key', (_e, key: TrustedPublicKey) => {
-    store.saveTrustedKey(key);
+  handleIpc('atelier:delete-signing-key', (_e, id: unknown) => {
+    store.deleteSigningKey(validateId(id));
     return store.getSnapshot();
   });
 
-  ipcMain.handle('atelier:delete-trusted-key', (_e, pubB64: string) => {
-    store.deleteTrustedKey(pubB64);
+  handleIpc('atelier:save-trusted-key', (_e, key: unknown) => {
+    store.saveTrustedKey(sanitizeTrustedKey(key));
     return store.getSnapshot();
   });
 
-  ipcMain.handle('atelier:export-json-file', async (_e, params: { defaultName: string; data: unknown }) => {
+  handleIpc('atelier:delete-trusted-key', (_e, pubB64: unknown) => {
+    store.deleteTrustedKey(validateId(pubB64));
+    return store.getSnapshot();
+  });
+
+  handleIpc('atelier:export-json-file', async (_e, rawParams: unknown) => {
+    if (!rawParams || typeof rawParams !== 'object' || Array.isArray(rawParams)) {
+      throw new Error('Invalid export request');
+    }
+    const params = rawParams as Record<string, unknown>;
+    const defaultName = sanitizeExportFileName(params.defaultName) ?? 'atelierdeck-export.json';
+    const serialized = JSON.stringify(params.data ?? null, null, 2);
+    if (Buffer.byteLength(serialized, 'utf-8') > MAX_JSON_BYTES) {
+      throw new Error('Export payload exceeds size limit');
+    }
     const res = await dialog.showSaveDialog(mainWindow!, {
-      defaultPath: path.join(app.getPath('documents'), params.defaultName),
+      defaultPath: path.join(app.getPath('documents'), defaultName),
       filters: [{ name: 'JSON', extensions: ['json'] }],
     });
     if (res.canceled || !res.filePath) return null;
-    fs.writeFileSync(res.filePath, JSON.stringify(params.data, null, 2), 'utf-8');
+    writeFileNoFollow(res.filePath, serialized);
     return res.filePath;
   });
 
-  ipcMain.handle('atelier:import-json-file', async () => {
+  handleIpc('atelier:import-json-file', async () => {
     const res = await dialog.showOpenDialog(mainWindow!, {
       properties: ['openFile'],
       filters: [{ name: 'CHM Key JSON', extensions: ['json', 'chkey'] }],
     });
     if (res.canceled || res.filePaths.length === 0) return null;
     const filePath = res.filePaths[0];
-    const content = fs.readFileSync(filePath, 'utf-8');
+    const content = readFileBoundedSync(filePath, MAX_JSON_BYTES).toString('utf-8');
     return { filePath, content };
   });
 
-  ipcMain.handle('atelier:open-external-editor', async (_e, filePath: string) => {
-    const resolved = path.resolve(filePath);
-    if (!store.isPathAllowed(resolved)) return;
-    await shell.openPath(resolved);
-  });
-
-  ipcMain.handle('atelier:show-in-folder', (_e, filePath: string) => {
-    const resolved = path.resolve(filePath);
-    if (!store.isPathAllowed(resolved)) return;
-    shell.showItemInFolder(resolved);
-  });
-
-  ipcMain.handle('atelier:open-external-url', async (_e, url: string) => {
-    try {
-      const parsed = new URL(url);
-      if (parsed.protocol === 'https:' || (parsed.protocol === 'http:' && parsed.hostname === 'localhost')) {
-        await shell.openExternal(url);
-      }
-    } catch {
-      // Ignore malformed URLs
+  handleIpc('atelier:open-external-editor', async (_e, filePath: unknown) => {
+    const targetPath = authorize(filePath);
+    if (!isImageExtension(targetPath)) {
+      throw new Error('Access denied: unsupported file type');
     }
+    await shell.openPath(targetPath);
   });
 
-  ipcMain.handle('atelier:update-settings', (_e, patch: Partial<LibraryDatabase['settings']>) => {
-    store.updateSettings(patch);
+  handleIpc('atelier:show-in-folder', (_e, filePath: unknown) => {
+    shell.showItemInFolder(authorize(filePath));
+  });
+
+  handleIpc('atelier:open-external-url', async (_e, url: unknown) => {
+    if (!isAllowedExternalUrl(url)) return;
+    await shell.openExternal(url as string);
+  });
+
+  handleIpc('atelier:update-settings', (_e, patch: unknown) => {
+    store.updateSettings(sanitizeSettingsPatch(patch));
     return store.getSnapshot();
   });
 
-  ipcMain.handle('atelier:window-control', (_e, action: 'minimize' | 'maximize' | 'close') => {
+  handleIpc('atelier:window-control', (_e, action: unknown) => {
     if (!mainWindow) return;
     if (action === 'minimize') mainWindow.minimize();
     else if (action === 'maximize') {
@@ -332,6 +418,8 @@ function registerIpcHandlers(): void {
       else mainWindow.maximize();
     } else if (action === 'close') {
       mainWindow.close();
+    } else {
+      throw new Error('Invalid window action');
     }
   });
 }
