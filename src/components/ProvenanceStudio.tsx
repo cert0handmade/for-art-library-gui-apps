@@ -13,39 +13,16 @@ import {
 import { CHM_LICENSES, CHM_VERIFY_BASE_URL } from '../chm/constants';
 import { decodeImageBytesToRgba8, type Rgba8Raster } from '../chm/png';
 import { certifyArtwork, verifyArtworkImageBytes, verifyProofAndOptionalRaster, type CertifyArtworkResult } from '../chm/protocol';
-import type { Locale, TranslationDict } from '../i18n/translations';
 import type {
-  ArtworkItem,
   LicenseId,
-  LocalSigningKey,
   PolicySignal,
   QrPlacement,
   QrTheme,
-  TrustedPublicKey,
   VerificationSummary,
 } from '../types/art';
 import { formatUnixDate } from '../utils/format';
-
-interface ProvenanceStudioProps {
-  t: TranslationDict;
-  locale: Locale;
-  artworks: ArtworkItem[];
-  preselectedArtwork: ArtworkItem | null;
-  signingKeys: LocalSigningKey[];
-  trustedKeys: TrustedPublicKey[];
-  onGoVault: () => void;
-  onSaveSignedArtwork: (params: {
-    sourcePath?: string;
-    suggestedName: string;
-    pngBytes: Uint8Array;
-    saveMode: 'alongside' | 'choose';
-    summary: VerificationSummary;
-  }) => Promise<void>;
-  onTrustPublicKey: (pubB64: string, label: string) => Promise<void>;
-  onCopyText: (text: string) => void;
-  onOpenExternalUrl: (url: string) => void;
-  onToast: (tone: 'success' | 'error' | 'info', message: string) => void;
-}
+import type { ProvenanceStudioProps, ProvenanceSubTab } from './provenance/types';
+export type { ProvenanceStudioProps };
 
 export function ProvenanceStudio({
   t,
@@ -61,7 +38,7 @@ export function ProvenanceStudio({
   onOpenExternalUrl,
   onToast,
 }: ProvenanceStudioProps) {
-  const [subTab, setSubTab] = useState<'certify' | 'verify'>('certify');
+  const [subTab, setSubTab] = useState<ProvenanceSubTab>('certify');
 
   // Certify state
   const [selectedArtId, setSelectedArtId] = useState<string>(preselectedArtwork?.id ?? '');
