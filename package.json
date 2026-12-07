@@ -17,7 +17,7 @@
     "@noble/ed25519": "^2.2.3",
     "@noble/hashes": "^1.7.1",
     "cborg": "^4.2.9",
-    "fast-png": "^6.4.0",
+    "fast-png": "^8.0.0",
     "jsqr": "^1.4.0",
     "lucide-react": "^0.475.0",
     "qrcode": "^1.5.4",
